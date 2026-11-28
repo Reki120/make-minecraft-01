@@ -1,83 +1,225 @@
-// The rules of a run: the world and the digger, the blocks carried, the gems dug, the clock, and
-// how a run ends (every gem dug, or the digger in lava). One step advances the twist's falling
-// blocks, the body, and the dig or place the mouse asked for.
-import { AIR, BLOCKS, DIRT, GEM, GEMS, HOTBAR, SAND, STONE, TILE, VIEW } from './config.js';
-import { createWorld } from './world.js';
-import { createPlayer } from './player.js';
+// The rules of a run. Gravity points up or down and turns over on a clock; the walker, the loose
+// sand and every death follow that one sign. Shards gathered raise the score, ember and the void
+// end the run, and the world keeps its day going underneath all of it.
+(function () {
+  'use strict';
 
-export const MODE_TITLE = 'title';
-export const MODE_PLAY = 'play';
-export const MODE_PAUSED = 'paused';
-export const MODE_WON = 'won';
-export const MODE_LOST = 'lost';
+  const { WORLD, B, BLOCKS, HOTBAR, PHYSICS, RULES } = window.TW;
 
-export function createGame(random) {
-  const world = createWorld(random);
-  const player = createPlayer(world);
-  const run = { mode: MODE_TITLE, time: 0, gems: 0, slot: 0, carried: { [DIRT]: 8, [SAND]: 4, [STONE]: 0 }, dug: 0, placed: 0, message: '' };
-  const camera = { x: 0, y: 0 };
+  function createGame(seed) {
+    const world = window.TW.createWorld();
+    const player = window.TW.createPlayer(world);
+    const events = [];
+    const game = {
+      world, player, events,
+      run: null,
+      target: null,
+      spawn: { x: 48, y: 40, z: 48 },
+    };
+    game.run = baseRun();
 
-  function reset() {
-    world.generate();
-    player.spawn(Math.floor(world.width / 2));
-    Object.assign(run, { time: 0, gems: 0, slot: 0, carried: { [DIRT]: 8, [SAND]: 4, [STONE]: 0 }, dug: 0, placed: 0, message: '' });
-    follow(1);
-  }
 
-  /** Ease the camera toward the digger, kept inside the world. */
-  function follow(rate) {
-    const b = player.body;
-    const tx = (b.x + 0.4) * TILE - VIEW.width / 2;
-    const ty = (b.y + 0.8) * TILE - VIEW.height / 2;
-    camera.x += (tx - camera.x) * rate;
-    camera.y += (ty - camera.y) * rate;
-    camera.x = Math.max(0, Math.min(world.width * TILE - VIEW.width, camera.x));
-    camera.y = Math.max(0, Math.min(world.height * TILE - VIEW.height, camera.y));
-  }
-
-  /** The cell under a point of the screen. */
-  function cellAt(px, py) {
-    return { x: Math.floor((px + camera.x) / TILE), y: Math.floor((py + camera.y) / TILE) };
-  }
-
-  function digAt(cx, cy) {
-    if (!player.reaches(cx, cy)) return false;
-    const id = world.dig(cx, cy);
-    if (id === AIR) return false;
-    run.dug += 1;
-    if (id === GEM) {
-      run.gems += 1;
-      run.message = run.gems === GEMS ? 'Last gem!' : `Gem ${run.gems} of ${GEMS}`;
-      if (run.gems === GEMS) run.mode = MODE_WON;
-    } else if (id in run.carried) run.carried[id] += 1;
-    return true;
-  }
-
-  function placeAt(cx, cy) {
-    const id = HOTBAR[run.slot];
-    if (run.carried[id] <= 0 || !player.reaches(cx, cy) || player.overlaps(cx, cy)) return false;
-    if (!world.place(cx, cy, id)) return false;
-    run.carried[id] -= 1;
-    run.placed += 1;
-    return true;
-  }
-
-  /** One step of play. */
-  function step(dt, controls) {
-    if (run.mode !== MODE_PLAY) return;
-    run.time += dt;
-    world.settle(dt);
-    if (player.update(dt, controls.move, controls.jump)) {
-      run.mode = MODE_LOST;
-      run.message = 'Burned in the lava';
+    function baseRun() {
+      return {
+        mode: 'title',
+        time: 0,
+        worldTime: RULES.dayLength * 0.2,
+        shards: 0,
+        goal: RULES.goal,
+        flipIn: RULES.firstFlip,
+        up: false,
+        flips: 0,
+        slot: 0,
+        toast: '',
+        toastTime: 0,
+        shake: 0,
+        flash: 0,
+        exposed: false,
+        reason: '',
+        mineTimer: 0,
+        placeTimer: 0,
+        rebuilds: 0,
+      };
     }
-    if (controls.slot >= 0) run.slot = controls.slot;
-    const cell = cellAt(controls.mouse.x, controls.mouse.y);
-    if (controls.dig) digAt(cell.x, cell.y);
-    if (controls.place) placeAt(cell.x, cell.y);
-    follow(0.12);
+
+    function reset(newSeed) {
+      const spawn = world.generate(newSeed);
+      game.spawn = spawn;
+      player.teleport(spawn.x, spawn.y, spawn.z);
+      player.yaw = Math.PI * 0.25;
+      player.pitch = -0.1;
+      Object.assign(game.run, baseRun());
+      game.target = null;
+      player.unstick();
+      return spawn;
+    }
+
+    function gravityDir() {
+      return game.run.up ? 1 : -1;
+    }
+
+    function toast(message, seconds = 2.6) {
+      game.run.toast = message;
+      game.run.toastTime = seconds;
+    }
+
+    function flip() {
+      const run = game.run;
+      run.up = !run.up;
+      run.flips += 1;
+      run.flipIn = RULES.flipEvery;
+      run.flash = 1;
+      run.shake = 1;
+      run.exposed = false;
+      player.onGround = false;
+      player.vel.y = 0;
+      world.wakeAllLoose();
+      events.push('flip');
+      toast(run.up ? 'THE SKY PULLS UP' : 'THE GROUND PULLS DOWN', 3.4);
+    }
+
+    function start() {
+      const run = game.run;
+      run.mode = 'play';
+      run.time = 0;
+      run.shards = 0;
+      run.flipIn = RULES.firstFlip;
+      run.up = false;
+      run.flips = 0;
+      run.slot = 0;
+      run.toast = 'Gather 12 shards. When the turn comes, find a roof.';
+      run.toastTime = 5;
+      run.mineTimer = 0;
+      run.placeTimer = 0;
+      run.shake = 0;
+      run.flash = 0;
+      events.push('start');
+    }
+
+    function die(reason) {
+      const run = game.run;
+      if (run.mode !== 'play') return;
+      run.mode = 'lost';
+      run.reason = reason;
+      events.push('lose');
+    }
+
+    function win() {
+      const run = game.run;
+      if (run.mode !== 'play') return;
+      run.mode = 'won';
+      run.reason = 'Dawnbreak';
+      events.push('win');
+    }
+
+    function tryMine() {
+      const hit = game.target;
+      if (!hit) return;
+      const id = world.dig(hit.x, hit.y, hit.z);
+      if (id === 0) return;
+      game.run.mineTimer = RULES.mineCooldown;
+      events.push('mine');
+      if (id === B.EMBER) {
+        toast('Ember splits under the pick. Step back.', 2);
+      }
+    }
+
+    function tryPlace() {
+      const hit = game.target;
+      if (!hit) return;
+      const x = hit.x + hit.nx;
+      const y = hit.y + hit.ny;
+      const z = hit.z + hit.nz;
+      if (!world.inside(x, y, z)) return;
+      const slot = game.run.slot;
+      const id = HOTBAR[slot];
+      if (!player.boxFreeAt(x, y, z, id)) return;
+      if (!world.place(x, y, z, id)) return;
+      game.run.placeTimer = RULES.placeCooldown;
+      events.push('place');
+    }
+
+    /** One tick of a run (or of the title's slow camera drift). */
+    function update(dt, controls) {
+      const run = game.run;
+      run.worldTime += dt;
+      run.shake = Math.max(0, run.shake - dt * 1.4);
+      if (run.toastTime > 0) run.toastTime = Math.max(0, run.toastTime - dt);
+      if (run.flipIn > 0) run.flipIn = Math.max(0, run.flipIn);
+      run.mineTimer = Math.max(0, run.mineTimer - dt);
+      run.placeTimer = Math.max(0, run.placeTimer - dt);
+
+      if (run.mode === 'title') {
+        player.yaw += dt * 0.035;
+        player.pitch = -0.08 + Math.sin(run.worldTime * 0.3) * 0.03;
+        game.target = null;
+        return;
+      }
+      if (run.mode !== 'play') {
+        game.target = null;
+        return;
+      }
+
+      run.time += dt;
+      run.flipIn -= dt;
+      if (run.flipIn <= 0) flip();
+
+      player.update(dt, controls, gravityDir());
+      world.settle(dt, gravityDir());
+
+      game.target = player.raycast();
+      if (controls.mine && run.mineTimer <= 0) tryMine();
+      if (controls.place && run.placeTimer <= 0) tryPlace();
+
+      const got = world.collectShards(player.pos.x, player.pos.y + 0.9, player.pos.z, 1.6);
+      if (got > 0) {
+        run.shards = Math.min(run.goal, run.shards + got);
+        events.push('pickup');
+        if (run.shards >= run.goal) win();
+        else toast(`Shard ${run.shards} of ${run.goal}`, 2.2);
+      }
+
+      if (player.touching(B.EMBER)) {
+        die('The ember caught you. Its heat ends the run.');
+        return;
+      }
+      const p = player.pos;
+      if (p.y > WORLD.voidAbove) {
+        die('You fell up into the open sky and kept going. Nothing was overhead.');
+        return;
+      }
+      if (p.y < WORLD.voidBelow) {
+        die('You fell out of the world. Keep to the stone.');
+        return;
+      }
+      if (p.x < -3 || p.x > WORLD.sx + 3 || p.z < -3 || p.z > WORLD.sz + 3) {
+        die('You walked off the edge of the world.');
+        return;
+      }
+
+      // Is there a roof for the next tumble? The HUD warns during the last seconds.
+      run.exposed = !run.up && !world.hasCover(p.x, p.y + PHYSICS.height, p.z, 1, 24);
+    }
+
+    function setSlot(slot) {
+      if (slot >= 0 && slot < HOTBAR.length) game.run.slot = slot;
+    }
+
+    function blockAt(hit) {
+      return hit ? BLOCKS[hit.id] : null;
+    }
+
+    reset(seed);
+    return {
+      world, player, events,
+      run: game.run,
+      get target() { return game.target; },
+      set target(value) { game.target = value; },
+      get spawn() { return game.spawn; },
+      reset, start, update, flip, die, win, setSlot, blockAt, gravityDir,
+    };
   }
 
-  reset();
-  return { world, player, run, camera, reset, step, follow, cellAt, digAt, placeAt, blockName: (id) => BLOCKS[id].name };
-}
+  window.TW = window.TW || {};
+  window.TW.createGame = createGame;
+})();
